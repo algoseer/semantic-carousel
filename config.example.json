@@ -1,0 +1,7 @@
+{
+  "root": "/path/to/your/media/drive",
+  "profiles": {
+    "alice": {"label": "Alice", "folder": "relative/path/to/alice-private-folder"},
+    "bob":   {"label": "Bob",   "folder": "relative/path/to/bob-private-folder"}
+  }
+}

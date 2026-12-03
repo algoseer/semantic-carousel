@@ -1,0 +1,10 @@
+requests
+Pillow
+tqdm
+opencv-python
+faiss-cpu
+streamlit
+streamlit-carousel
+torch
+transformers[sentencepiece]
+sentencepiece

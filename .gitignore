@@ -1,0 +1,10 @@
+# local data: never commit (photos, thumbnails, embeddings, logs, secrets)
+.venv/
+__pycache__/
+*.db
+*.log
+thumbs/
+.secret_key
+config.json
+nohup.out
+*.npy

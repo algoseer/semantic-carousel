@@ -1,10 +1,12 @@
-requests
-Pillow
-tqdm
-opencv-python
-faiss-cpu
-streamlit
-streamlit-carousel
+# CPU-only PyTorch (the default PyPI wheel pulls multi-GB CUDA libs):
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 torch
-transformers[sentencepiece]
+torchvision
+sentence-transformers>=6
+transformers>=5
+flask>=3
+pillow
+pillow-heif   # optional: HEIC support
+numpy
 sentencepiece
+protobuf
