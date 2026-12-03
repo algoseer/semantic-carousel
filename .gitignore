@@ -4,6 +4,7 @@ __pycache__/
 *.db
 *.log
 thumbs/
+vthumbs/
 .secret_key
 config.json
 nohup.out

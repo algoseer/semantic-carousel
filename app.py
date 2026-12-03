@@ -1,4 +1,4 @@
-import io, os, threading, collections, numpy as np, torch
+import io, os, sqlite3, functools, threading, collections, numpy as np, torch
 from urllib.parse import urlencode
 from flask import Flask, request, send_file, abort, render_template_string, session, redirect
 from PIL import Image, ImageOps
@@ -81,13 +81,17 @@ def gemma(full):
 
 def feat(t):
     return getattr(t, "pooler_output", t)
-def embed_siglip(text=None, image=None):
+@functools.lru_cache(maxsize=64)                     # image and video searches share one text embedding
+def _siglip_text(text):
     m, p = siglip()
     with torch.no_grad():
-        if text is not None:
-            f = feat(m.get_text_features(**p(text=[text.lower()], padding="max_length", max_length=64, return_tensors="pt")))
-        else:
-            f = feat(m.get_image_features(**p(images=image, return_tensors="pt")))
+        f = feat(m.get_text_features(**p(text=[text.lower()], padding="max_length", max_length=64, return_tensors="pt")))
+    return torch.nn.functional.normalize(f, dim=-1)[0].numpy().astype(np.float32)
+def embed_siglip(text=None, image=None):
+    if text is not None: return _siglip_text(text)
+    m, p = siglip()
+    with torch.no_grad():
+        f = feat(m.get_image_features(**p(images=image, return_tensors="pt")))
     return torch.nn.functional.normalize(f, dim=-1)[0].numpy().astype(np.float32)
 def embed_gemma(text=None, image=None):
     if text is not None:
@@ -131,6 +135,60 @@ def search(model, text=None, image=None, like=None):
         res = fuse(lists)
     return res[:TOPK]
 
+# ---- videos: keyframes embedded with SigLIP2 (embed_video.py); same privacy rules as images ----
+VDB = os.path.join(HERE, "emb_vsiglip.db"); VTHUMBS = os.path.join(HERE, "vthumbs")
+def vdb():
+    db = sqlite3.connect(VDB, timeout=30)
+    db.execute("CREATE TABLE IF NOT EXISTS vframes (fid INTEGER PRIMARY KEY AUTOINCREMENT, vid INTEGER, t REAL, vec BLOB)")
+    db.execute("CREATE TABLE IF NOT EXISTS vdone (vid INTEGER PRIMARY KEY, nframes INTEGER)")
+    return db
+_vi = [None, None]
+def vindex():                                         # (fid, vid, t, matrix) per embedded frame; reloads as the embedder adds videos
+    db = vdb(); n = db.execute("SELECT COUNT(*) FROM vframes").fetchone()[0]
+    if _vi[0] != n:
+        rows = db.execute("SELECT fid, vid, t, vec FROM vframes ORDER BY fid").fetchall()
+        if rows:
+            _vi[1] = (np.array([r[0] for r in rows]), np.array([r[1] for r in rows]), np.array([r[2] for r in rows]),
+                      np.stack([np.frombuffer(r[3], dtype=np.float32) for r in rows]))
+        else:
+            _vi[1] = (np.zeros(0, int), np.zeros(0, int), np.zeros(0), np.zeros((0, 1), np.float32))
+        _vi[0] = n
+    return _vi[1]
+_vown = [None, None]
+def vowners():
+    db = meta()
+    try: n = db.execute("SELECT COUNT(*) FROM videos").fetchone()[0]
+    except sqlite3.OperationalError: return np.zeros(0, dtype=np.int8)
+    if _vown[0] != n:
+        arr = np.zeros((db.execute("SELECT MAX(id) FROM videos").fetchone()[0] + 1) if n else 0, dtype=np.int8)
+        for i, fol in db.execute("SELECT id, folder FROM videos"): arr[i] = folder_code(fol)
+        _vown[0], _vown[1] = n, arr
+    return _vown[1]
+def visible_v(ids, v):
+    o = vowners()[ids]; return (o == 0) | (o == CODE.get(v, -1))
+def can_see_v(i, v):
+    o = vowners(); return 0 <= i < len(o) and (o[i] == 0 or o[i] == CODE.get(v, -1))
+def fmt(sec):
+    sec = int(sec or 0); return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
+
+def video_hits(text=None, image=None, k=8):           # best-matching moment per video, SigLIP2 only
+    fids, vids, ts, mat = vindex()
+    if not len(fids): return []
+    s = mat @ embed_siglip(text=text, image=image)
+    s[~visible_v(vids, viewer())] = -9                 # other people's private videos never enter the ranking
+    out, seen = [], set()
+    for j in np.argsort(-s):
+        if s[j] <= -9: break
+        vid = int(vids[j])
+        if vid in seen: continue
+        seen.add(vid); out.append((vid, int(fids[j]), float(ts[j]), float(s[j])))
+        if len(out) >= k: break
+    db, o, rows = meta(), vowners(), []
+    for vid, fid, t, sc in out:
+        path, folder, dur = db.execute("SELECT path, folder, duration FROM videos WHERE id=?", (vid,)).fetchone()
+        rows.append((vid, fid, t, sc, path, folder, fmt(dur), LABEL.get(int(o[vid]))))
+    return rows
+
 HEAD = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Media Search</title>
 <style>
@@ -160,6 +218,10 @@ button{padding:10px 18px;border:0;border-radius:8px;background:var(--acc);color:
 .pager a{padding:5px 10px;border:1px solid var(--bd);border-radius:6px;color:var(--acc);text-decoration:none;background:var(--card)}
 .pager b{padding:5px 10px}.sortbar a{color:var(--acc);text-decoration:none}.sortbar b{color:var(--fg)}
 .card.hl{outline:3px solid var(--acc)}
+.strip{display:flex;flex-wrap:wrap;gap:6px}.strip a{width:120px;font-size:11px;color:var(--mut);text-decoration:none}
+.strip img{width:120px;height:80px;object-fit:cover;border-radius:6px;display:block}
+.play{position:absolute;right:6px;top:6px;background:#000a;color:#fff;border-radius:4px;padding:1px 6px;font-size:11px}
+.vc{position:relative}
 </style><main>
 <h2 style="margin:0 0 10px">Media Search</h2>
 <div class=bar>Viewing as <b>{{ who or 'Public' }}</b>
@@ -176,9 +238,17 @@ PAGE = HEAD + """<form method=post enctype=multipart/form-data action="/">
   <label><input type=radio name=model value={{v}} {{'checked' if model==v}}> {{l}}</label>{% endfor %}
  </div>
 </form>
-<div class=prog>Indexed: SigLIP2 {{n.siglip}}/{{total}} · Gemma {{n.gemma}}/{{total}} · Gemma indexes a partial sample; SigLIP2 covers everything (reload to refresh)</div>
+<div class=prog>Indexed: SigLIP2 {{n.siglip}}/{{total}} · Gemma {{n.gemma}}/{{total}} · Videos {{nv.done}}/{{nv.total}} · Gemma indexes a partial sample; SigLIP2 covers everything (reload to refresh)</div>
 {% if err %}<p class=err>{{err}}</p>{% endif %}
 {% if title %}<h3>{{title}}</h3>{% endif %}
+{% if videos %}<h4 style="margin:10px 0 6px">🎬 Videos <span class=prog>best-matching moment per video</span></h4>
+<div class=grid style="margin-bottom:14px">
+{% for vid,fid,t,s,path,folder,dur,priv in videos %}
+ <div class=card><a class=vc href="/watch/{{vid}}?t={{t|int}}"><img loading=lazy src="/vthumb/{{fid}}"><span class=play>▶ {{'%d:%02d'|format(t//60, t%60)}}</span></a>
+ <div>{% if priv %}<span class=lock>🔒 {{priv}} private</span><br>{% endif %}{{path.split('/')[-1]}}<br>{{folder}} · {{dur}}<br>siglip {{'%.3f'|format(s)}}
+ <br><a href="/watch/{{vid}}?t={{t|int}}">▶ play at this moment</a> · <a href="/folder?p={{folder|urlencode}}">📁 folder</a></div></div>
+{% endfor %}</div>{% elif vnote %}<p class=prog>🎬 Videos are indexed with SigLIP2 only. Pick SigLIP2 or Both to include them.</p>{% endif %}
+{% if videos or results %}{% if videos and results %}<h4 style="margin:10px 0 6px">🖼 Images</h4>{% endif %}{% endif %}
 <div class=grid>
 {% for i,s,raw,path,folder,priv in results %}
  <div class=card><a href="/img/{{i}}" target=_blank><img loading=lazy src="/thumb/{{i}}"></a>
@@ -186,7 +256,7 @@ PAGE = HEAD + """<form method=post enctype=multipart/form-data action="/">
  <br><a href="/similar/{{i}}?model={{model}}">more like this</a> · <a href="/folder?p={{folder|urlencode}}&hl={{i}}#img{{i}}">📁 browse folder</a></div></div>
 {% endfor %}</div></main>"""
 
-def render(results, q="", model="siglip", title=None, err=None):
+def render(results, q="", model="siglip", title=None, err=None, videos=None, vnote=False):
     v = viewer()
     inf = info([r[0] for r in results]); o = owners()
     rows = [(i, s, raw, *inf[i], LABEL.get(int(o[i]))) for i, s, raw in results]
@@ -194,7 +264,12 @@ def render(results, q="", model="siglip", title=None, err=None):
     for k in ("siglip", "gemma"):
         ids = index(k)[1]; n[k] = int(visible(ids, v).sum()) if len(ids) else 0
     tot = int(visible(np.arange(len(o)), v).sum())
+    vo = vowners(); okv = [r[0] for r in meta().execute("SELECT id FROM videos WHERE failed=0")] if len(vo) else []
+    done = [r[0] for r in vdb().execute("SELECT vid FROM vdone")]
+    nv = {"total": int(visible_v(np.array(okv, dtype=int), v).sum()) if okv else 0,
+          "done": int(visible_v(np.array(done, dtype=int), v).sum()) if done else 0}
     return render_template_string(PAGE, results=rows, q=q, model=model, title=title, err=err, n=n, total=tot,
+                                  videos=videos, vnote=vnote, nv=nv,
                                   viewer=v, who=PROFILES[v][0] if v else None,
                                   profiles={k: p[0] for k, p in PROFILES.items()})
 
@@ -207,9 +282,11 @@ def home():
     try:
         if f and f.filename:
             im = ImageOps.exif_transpose(Image.open(f.stream)).convert("RGB"); im.thumbnail((768, 768))
-            return render(search(model, image=im), q, model, f"Matches for uploaded image {f.filename}")
+            vh = video_hits(image=im) if model != "gemma" else None
+            return render(search(model, image=im), q, model, f"Matches for uploaded image {f.filename}", videos=vh, vnote=model == "gemma")
         if q:
-            return render(search(model, text=q), q, model, f"Results for “{q}”")
+            vh = video_hits(text=q) if model != "gemma" else None
+            return render(search(model, text=q), q, model, f"Results for “{q}”", videos=vh, vnote=model == "gemma")
     except Exception as e:
         return render([], q, model, err=f"Search failed: {e}")
     return render([], q, model)
@@ -237,6 +314,47 @@ def thumb(i):
 def full(i):
     return _serve(i, os.path.join(ROOT, _path(i)))
 
+# ---- video endpoints (hidden videos 404 exactly like nonexistent ones) ----
+NOPLAY = {"hevc", "mpeg1video", "mpeg2video", "mjpeg", "wmv3", "vc1"}      # codecs many browsers can't decode
+def _vrow(vid):
+    r = meta().execute("SELECT path, folder, duration, codec FROM videos WHERE id=? AND failed=0", (vid,)).fetchone()
+    if not r or not can_see_v(vid, viewer()): abort(404)
+    return r
+def _vserve(vid, p, **kw):
+    resp = send_file(p, conditional=True, **kw)        # conditional => HTTP Range, so seeking works
+    if vowners()[vid] != 0: resp.headers["Cache-Control"] = "private, no-store"
+    return resp
+@app.route("/video/<int:vid>")
+def video(vid):
+    return _vserve(vid, os.path.join(ROOT, _vrow(vid)[0]), as_attachment=bool(request.args.get("download")))
+@app.route("/vthumb/<int:fid>")
+def vthumb(fid):
+    r = vdb().execute("SELECT vid FROM vframes WHERE fid=?", (fid,)).fetchone()
+    if not r or not can_see_v(r[0], viewer()): abort(404)
+    p = os.path.join(VTHUMBS, f"{fid}.jpg")
+    return _vserve(r[0], p) if os.path.exists(p) else abort(404)
+
+WATCH = HEAD + """
+<div class=crumbs><a href="/">🔎 Search</a> › <a href="/folder?p={{folder|urlencode}}">📁 {{folder}}</a></div>
+<h3 style="margin:6px 0">{{name}} <span class=prog>{{dur}}{% if priv %} · <span class=lock>🔒 {{priv}} private</span>{% endif %}</span></h3>
+<video id=pl controls preload=metadata src="/video/{{vid}}" style="width:100%;max-height:70vh;background:#000;border-radius:8px"></video>
+<p class=prog id=msg>{% if warn %}⚠ This file uses {{codec}}, which many browsers can't play. {% endif %}<a href="/video/{{vid}}?download=1" style="color:var(--acc)">Download original</a></p>
+{% if frames %}<h4>Moments <span class=prog>click to jump</span></h4>
+<div class=strip>{% for fid,t in frames %}<a href="#" onclick="seek({{t}});return false"><img loading=lazy src="/vthumb/{{fid}}">{{'%d:%02d'|format(t//60, t%60)}}</a>{% endfor %}</div>{% endif %}
+<script>
+const pl=document.getElementById('pl'), t0={{t}};
+pl.addEventListener('loadedmetadata',()=>{ if(t0>0) pl.currentTime=t0; });
+pl.addEventListener('error',()=>{ document.getElementById('msg').insertAdjacentHTML('afterbegin','⚠ Your browser could not play this file; download it instead. '); });
+function seek(t){ pl.currentTime=t; pl.play(); window.scrollTo({top:0,behavior:'smooth'}); }
+</script></main>"""
+@app.route("/watch/<int:vid>")
+def watch(vid):
+    path, folder, dur, codec = _vrow(vid); v = viewer()
+    frames = vdb().execute("SELECT fid, t FROM vframes WHERE vid=? ORDER BY t", (vid,)).fetchall()
+    return render_template_string(WATCH, vid=vid, name=os.path.basename(path), folder=folder, dur=fmt(dur), codec=codec, warn=codec in NOPLAY,
+                                  frames=frames, t=request.args.get("t", 0, type=float), priv=LABEL.get(folder_code(folder)),
+                                  viewer=v, who=PROFILES[v][0] if v else None, profiles={k: x[0] for k, x in PROFILES.items()})
+
 # ---- folder browser ----
 PER = 120
 _folders = [None, None]
@@ -251,12 +369,23 @@ def folder_code(f):
     return 0
 def folder_ok(f, v):
     c = folder_code(f); return c == 0 or c == CODE.get(v, -1)
+_vfolders = [None, None]
+def vfolders():
+    db = meta()
+    try: n = db.execute("SELECT COUNT(*) FROM videos WHERE failed=0").fetchone()[0]
+    except sqlite3.OperationalError: return {}
+    if _vfolders[0] != n:
+        _vfolders[0], _vfolders[1] = n, dict(db.execute("SELECT folder, COUNT(*) FROM videos WHERE failed=0 GROUP BY folder"))
+    return _vfolders[1]
 
 FOLDER = HEAD + """
 <div class=crumbs><a href="/">🔎 Search</a> › <a href="/folder">drive</a>{% for name,path in crumbs %} › <a href="/folder?p={{path|urlencode}}">{{name}}</a>{% endfor %}</div>
 <h3 style="margin:6px 0">{{ crumbs[-1][0] if crumbs else 'All folders' }}
- <span class=prog>{{here}} image{{'' if here==1 else 's'}} here{% if priv %} · <span class=lock>🔒 {{priv}} private</span>{% endif %}</span></h3>
+ <span class=prog>{{here}} image{{'' if here==1 else 's'}}{% if here_v %}, {{here_v}} video{{'' if here_v==1 else 's'}}{% endif %} here{% if priv %} · <span class=lock>🔒 {{priv}} private</span>{% endif %}</span></h3>
 {% if subs %}<div class=subs>{% for name,c,path in subs %}<a class=sub href="/folder?p={{path|urlencode}}">📁 {{name}} <small>({{c}})</small></a>{% endfor %}</div>{% endif %}
+{% if vrows %}<h4 style="margin:6px 0">🎬 Videos</h4><div class=grid style="margin-bottom:14px">
+{% for i,path,dur,fid in vrows %}<div class=card><a class=vc href="/watch/{{i}}">{% if fid %}<img loading=lazy src="/vthumb/{{fid}}">{% else %}<div style="aspect-ratio:1;display:flex;align-items:center;justify-content:center;font-size:40px">🎬</div>{% endif %}<span class=play>▶ {{dur}}</span></a>
+ <div>{{path.split('/')[-1]}}</div></div>{% endfor %}</div>{% endif %}
 {% if here %}
 <div class=sortbar>Sort: {% if sort=='name' %}<b>name</b>{% else %}<a href="{{base}}&sort=name">name</a>{% endif %} ·
  {% if sort=='date' %}<b>newest first</b>{% else %}<a href="{{base}}&sort=date">newest first</a>{% endif %}</div>
@@ -279,13 +408,14 @@ def folder():
     v = viewer(); p = (request.args.get("p") or "").strip("/")
     sort = "date" if request.args.get("sort") == "date" else "name"
     fl = {f: c for f, c in folders().items() if folder_ok(f, v)}      # other people's private folders don't exist here
-    here = fl.get(p, 0)
+    vfl = {f: c for f, c in vfolders().items() if folder_ok(f, v)}
+    here, here_v = fl.get(p, 0), vfl.get(p, 0)
     subc = collections.Counter()
-    for f, c in fl.items():
+    for f, c in list(fl.items()) + list(vfl.items()):               # subfolder counts = images + videos
         if p == "" or f.startswith(p + "/"):
             rest = f[len(p) + 1:] if p else f
             if rest: subc[rest.split("/")[0]] += c
-    if p and not here and not subc: abort(404)
+    if p and not here and not here_v and not subc: abort(404)
     db = meta(); pages = max(1, -(-here // PER)); hl = request.args.get("hl", type=int); page = request.args.get("page", type=int)
     if page is None:
         page = 0
@@ -300,10 +430,15 @@ def folder():
     page = min(max(page, 0), pages - 1)
     order = "path COLLATE NOCASE" if sort == "name" else "mtime DESC, path"
     rows = db.execute(f"SELECT id, path FROM images WHERE folder=? ORDER BY {order} LIMIT ? OFFSET ?", (p, PER, page * PER)).fetchall() if here else []
+    vrows = []
+    if here_v and page == 0:                                        # videos listed once, above the first page of images
+        vr = db.execute("SELECT id, path, duration FROM videos WHERE folder=? AND failed=0 ORDER BY path COLLATE NOCASE LIMIT 300", (p,)).fetchall()
+        poster = dict(vdb().execute(f"SELECT vid, MIN(fid) FROM vframes WHERE vid IN ({','.join('?' * len(vr))}) GROUP BY vid", [r[0] for r in vr]).fetchall())
+        vrows = [(i, pth, fmt(d), poster.get(i)) for i, pth, d in vr]
     parts = p.split("/") if p else []
     crumbs = [(parts[k], "/".join(parts[:k + 1])) for k in range(len(parts))]
     subs = [(n, c, f"{p}/{n}" if p else n) for n, c in sorted(subc.items(), key=lambda x: x[0].lower())]
-    return render_template_string(FOLDER, rows=rows, crumbs=crumbs, subs=subs, here=here, sort=sort, page=page, pages=pages, hl=hl,
+    return render_template_string(FOLDER, rows=rows, crumbs=crumbs, subs=subs, here=here, here_v=here_v, vrows=vrows, sort=sort, page=page, pages=pages, hl=hl,
                                   base="/folder?" + urlencode({"p": p}), priv=LABEL.get(folder_code(p)),
                                   viewer=v, who=PROFILES[v][0] if v else None, profiles={k: x[0] for k, x in PROFILES.items()})
 
